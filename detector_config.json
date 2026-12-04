@@ -1,0 +1,18 @@
+{
+  "model_id": "Deckard618/imdet",
+  "input_size": 256,
+  "mean": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "std": [
+    1.0,
+    1.0,
+    1.0
+  ],
+  "output_type": "logits",
+  "fake_index": 0,
+  "crop_largest_face": false,
+  "resize_mode": "shorter_side_center_crop"
+}

@@ -19,6 +19,20 @@ from PIL import ExifTags, Image
 APP_DIR = Path(__file__).resolve().parent
 DEFAULT_MODEL = APP_DIR / "models" / "detector.onnx"
 DEFAULT_CONFIG = APP_DIR / "models" / "detector_config.json"
+PRETRAINED_MODEL_REPO = "Deckard618/imdet"
+PRETRAINED_MODEL_REVISION = "5c957f2ccc4240b725ae4eb060c17214a017e2c1"
+PRETRAINED_MODEL_FILE = "pe_tiny/model.onnx"
+PRETRAINED_MODEL_SHA256 = "87cf796d2ca7cd20039e17c4be40ff4559f58d16d29410e38e3fb8234e60c10e"
+PRETRAINED_CONFIG = {
+    "model_id": PRETRAINED_MODEL_REPO,
+    "input_size": 256,
+    "mean": [0.0, 0.0, 0.0],
+    "std": [1.0, 1.0, 1.0],
+    "output_type": "logits",
+    "fake_index": 0,
+    "crop_largest_face": False,
+    "resize_mode": "shorter_side_center_crop",
+}
 MAX_FILE_BYTES = 200 * 1024 * 1024
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
@@ -251,6 +265,52 @@ def load_detector_config(config_path: Path) -> dict[str, Any]:
     return defaults
 
 
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def resolve_detector(model_path: Path, config_path: Path):
+    """Use a supplied model, or fetch the pinned public PE-Tiny ONNX model once."""
+    custom_model_requested = bool(os.environ.get("MEDIA_DETECTOR_MODEL"))
+    if model_path.exists():
+        config = load_detector_config(config_path)
+        source = "pretrained" if config.get("model_id") == PRETRAINED_MODEL_REPO else "local"
+        return model_path, config, source
+    if custom_model_requested:
+        raise FileNotFoundError(f"MEDIA_DETECTOR_MODEL does not exist: {model_path}")
+
+    try:
+        from huggingface_hub import hf_hub_download
+
+        downloaded = Path(
+            hf_hub_download(
+                repo_id=PRETRAINED_MODEL_REPO,
+                filename=PRETRAINED_MODEL_FILE,
+                revision=PRETRAINED_MODEL_REVISION,
+                repo_type="model",
+            )
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            "The pretrained AI-image model could not be downloaded. Check your internet connection "
+            "and confirm huggingface_hub is installed."
+        ) from exc
+
+    if sha256_file(downloaded) != PRETRAINED_MODEL_SHA256:
+        raise RuntimeError("The downloaded detector failed its SHA-256 integrity check.")
+
+    model_path.parent.mkdir(parents=True, exist_ok=True)
+    if downloaded.resolve() != model_path.resolve():
+        shutil.copyfile(downloaded, model_path)
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(json.dumps(PRETRAINED_CONFIG, indent=2) + "\n", encoding="utf-8")
+    return model_path, dict(PRETRAINED_CONFIG), "pretrained"
+
+
 @st.cache_resource(show_spinner=False)
 def get_onnx_session(model_path: str):
     import onnxruntime as ort
@@ -275,7 +335,17 @@ def prepare_image(image: Image.Image, config: dict[str, Any]) -> tuple[np.ndarra
             used_face_crop = True
 
     size = int(config.get("input_size", 224))
-    image = image.resize((size, size), Image.Resampling.BILINEAR)
+    if config.get("resize_mode") == "shorter_side_center_crop":
+        width, height = image.size
+        scale = size / min(width, height)
+        resized_width = max(size, int(width * scale))
+        resized_height = max(size, int(height * scale))
+        image = image.resize((resized_width, resized_height), Image.Resampling.BILINEAR)
+        left = int(round((resized_width - size) / 2.0))
+        top = int(round((resized_height - size) / 2.0))
+        image = image.crop((left, top, left + size, top + size))
+    else:
+        image = image.resize((size, size), Image.Resampling.BILINEAR)
     array = np.asarray(image, dtype=np.float32) / 255.0
     mean = np.asarray(config.get("mean", [0.485, 0.456, 0.406]), dtype=np.float32)
     std = np.asarray(config.get("std", [0.229, 0.224, 0.225]), dtype=np.float32)
@@ -286,16 +356,10 @@ def prepare_image(image: Image.Image, config: dict[str, Any]) -> tuple[np.ndarra
 
 
 def predict_ai_probability(
-    images: list[Image.Image], model_path: Path, config_path: Path
+    images: list[Image.Image], model_path: Path, config_path: Path, media_type: str
 ) -> dict[str, Any]:
-    if not model_path.exists():
-        return {
-            "status": "not_configured",
-            "message": "No trained detector model was supplied, so no AI probability is available.",
-        }
-
     try:
-        config = load_detector_config(config_path)
+        model_path, config, source = resolve_detector(model_path, config_path)
         session = get_onnx_session(str(model_path.resolve()))
         input_info = session.get_inputs()[0]
         probabilities: list[float] = []
@@ -327,10 +391,17 @@ def predict_ai_probability(
         if not probabilities:
             raise ValueError("No frames were available for model inference.")
         average = float(np.mean(probabilities))
-        if average >= 0.70:
-            interpretation = "Model suggests AI-generated or manipulated content"
+        if source == "pretrained" and media_type == "video":
+            if average >= 0.70:
+                interpretation = "AI-generated signals found in sampled frames"
+            elif average <= 0.30:
+                interpretation = "No strong AI-generated signal in sampled frames"
+            else:
+                interpretation = "Sampled-frame result is inconclusive"
+        elif average >= 0.70:
+            interpretation = "AI-generated signal detected" if source == "pretrained" else "Model suggests AI-generated or manipulated content"
         elif average <= 0.30:
-            interpretation = "Model found no strong AI/manipulation signal"
+            interpretation = "No strong AI-generated signal detected" if source == "pretrained" else "Model found no strong AI/manipulation signal"
         else:
             interpretation = "Model result is inconclusive"
         return {
@@ -340,12 +411,18 @@ def predict_ai_probability(
             "sample_probabilities": [round(item, 5) for item in probabilities],
             "samples_analyzed": len(probabilities),
             "face_crops_used": crops_used,
+            "detector_source": source,
+            "detector_name": "PE-Tiny pretrained AI-image detector" if source == "pretrained" else "Local ONNX detector",
+            "media_type": media_type,
             "model_file": model_path.name,
+            "model_repository": PRETRAINED_MODEL_REPO if source == "pretrained" else None,
+            "model_revision": PRETRAINED_MODEL_REVISION if source == "pretrained" else None,
+            "model_license": "Apache-2.0" if source == "pretrained" else None,
         }
     except Exception as exc:
         return {
             "status": "error",
-            "message": f"The local detector could not run: {_safe_text(exc)}",
+            "message": f"The AI detector could not run: {_safe_text(exc)}",
         }
 
 
@@ -369,17 +446,32 @@ def render_model_result(model_result: dict[str, Any]) -> None:
     if model_result["status"] == "available":
         probability = model_result["mean_ai_or_manipulation_probability"]
         left, right = st.columns([1, 2])
-        left.metric("Model score", f"{probability:.1%}")
+        if model_result.get("detector_source") == "pretrained" and model_result.get("media_type") == "video":
+            metric_label = "Mean sampled-frame score"
+        elif model_result.get("detector_source") == "pretrained":
+            metric_label = "AI-image score"
+        else:
+            metric_label = "Model score"
+        left.metric(metric_label, f"{probability:.1%}")
         right.write(f"**{model_result['message']}**")
-        st.caption(
-            "This is a model estimate, not proof. Its reliability depends on training data, "
-            "preprocessing, and performance on media like this file."
-        )
+        if model_result.get("detector_source") == "pretrained":
+            st.caption(
+                "Pretrained PE-Tiny model. It is an image classifier; for videos, it scores sampled frames "
+                "individually and does not analyze motion or frame-to-frame inconsistencies."
+            )
+        else:
+            st.caption(
+                "This is a model estimate, not proof. Its reliability depends on training data, "
+                "preprocessing, and performance on media like this file."
+            )
         st.progress(probability)
-        st.caption(
-            f"Analyzed {model_result['samples_analyzed']} sample(s); "
-            f"face crops used: {model_result['face_crops_used']}."
-        )
+        if model_result.get("detector_source") == "pretrained":
+            st.caption(f"Detector: {model_result['detector_name']} · analyzed {model_result['samples_analyzed']} sample(s).")
+        else:
+            st.caption(
+                f"Analyzed {model_result['samples_analyzed']} sample(s); "
+                f"face crops used: {model_result['face_crops_used']}."
+            )
     elif model_result["status"] == "not_configured":
         st.info(model_result["message"])
         st.markdown(
@@ -439,7 +531,11 @@ def analyze_file(
         model_path_raw = os.environ.get("MEDIA_DETECTOR_MODEL", str(DEFAULT_MODEL))
         model_path = Path(model_path_raw).expanduser()
         config_path = Path(os.environ.get("MEDIA_DETECTOR_CONFIG", str(DEFAULT_CONFIG))).expanduser()
-        report["ai_detector"] = predict_ai_probability(model_images, model_path, config_path)
+        report["ai_detector"] = predict_ai_probability(model_images, model_path, config_path, media_type)
+        if media_type == "video" and report["ai_detector"].get("detector_source") == "pretrained":
+            report["limitations"].append(
+                "The pretrained AI-image model scores sampled video frames independently; it does not detect temporal artifacts."
+            )
 
     report["preview_image"] = preview_image if media_type == "image" else None
     report["sampled_frames"] = sampled_frames if media_type == "video" else []
@@ -456,14 +552,14 @@ def serializable_report(report: dict[str, Any]) -> dict[str, Any]:
 
 with st.sidebar:
     st.markdown("## 🔎 Media Trust Lab")
-    st.caption("Research prototype · DFDC-informed workflow")
+    st.caption("Research prototype · pretrained detector with optional DFDC fine-tuning")
     st.markdown("---")
     st.markdown("### Checks in this prototype")
     st.markdown(
         "1. SHA-256 file fingerprint\n"
         "2. Optional C2PA Content Credentials\n"
         "3. Image or video metadata\n"
-        "4. Optional local AI detector"
+        "4. Local ONNX AI-image detector"
     )
     st.markdown("---")
     st.caption(
@@ -485,6 +581,10 @@ st.markdown(
 st.info(
     "This is a research prototype. A missing credential or low model score cannot prove that media is real. "
     "Technical signals also cannot determine whether a person consented to the media's use."
+)
+st.caption(
+    "The first AI analysis downloads a 12.5 MB pretrained model. Uploaded media is not sent to Hugging Face; "
+    "model inference runs on the machine hosting this app. Video scores are frame-level estimates."
 )
 
 uploaded = st.file_uploader(
@@ -552,7 +652,15 @@ else:
             metric1, metric2, metric3 = st.columns(3)
             metric1.metric("SHA-256", report["sha256"][:16] + "…")
             if ai.get("status") == "available":
-                metric2.metric("AI / manipulation score", f"{ai['mean_ai_or_manipulation_probability']:.1%}")
+                if ai.get("detector_source") == "pretrained" and report["media_type"] == "video":
+                    metric_label = "Mean frame score"
+                elif ai.get("detector_source") == "pretrained":
+                    metric_label = "AI-image score"
+                else:
+                    metric_label = "AI / manipulation score"
+                metric2.metric(metric_label, f"{ai['mean_ai_or_manipulation_probability']:.1%}")
+            elif ai.get("status") == "error":
+                metric2.metric("AI detector", "Unavailable")
             else:
                 metric2.metric("AI detector", "Not configured")
             metric3.metric("C2PA credential", "Found" if c2pa.get("manifest_found") else (
@@ -577,6 +685,8 @@ else:
                 st.markdown("#### Overall reading")
                 if ai.get("status") == "available":
                     st.write(f"**Model:** {ai['message']}.")
+                elif ai.get("status") == "error":
+                    st.warning(f"**AI detector unavailable:** {ai['message']}")
                 else:
                     st.write("**AI classification:** unavailable because no trained detector model is installed.")
                 st.write(f"**Provenance:** {c2pa['message']}")

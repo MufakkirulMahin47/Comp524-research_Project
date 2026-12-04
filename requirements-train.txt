@@ -1,0 +1,5 @@
+-r requirements.txt
+torch>=2.6
+torchvision>=0.21
+onnx>=1.16
+onnxscript>=0.3
