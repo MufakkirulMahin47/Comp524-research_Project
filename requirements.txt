@@ -1,0 +1,5 @@
+streamlit>=1.38,<2.0
+numpy>=1.26
+Pillow>=10.0
+opencv-python-headless>=4.8
+onnxruntime>=1.17
